@@ -1,5 +1,11 @@
 # Al Assas - FireGuard Platform
 
+## Demo
+
+Compare normal, high-risk, and fire-alert conditions using fictional sensor readings.
+
+[Open the demo on GitHub Pages](https://akram00000.github.io/project-demos/?project=fireguard) · [Portfolio demo](https://portfolio-main-akram00000s-projects.vercel.app/demos/index.html?project=fireguard)
+
 Comprehensive wildfire and intrusion monitoring platform that combines:
 - A mobile operations app built with Expo/React Native
 - A Flask backend for sensor fusion, camera inference, and alerting
