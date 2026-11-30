@@ -23,7 +23,13 @@ Lancement :
     python server.py
 """
 
-import os, json, math, time, threading, base64, io
+import os, json, math, time, threading, base64, io, sys
+# Log messages use emoji; avoid crashes on consoles with a legacy encoding (e.g. Windows cp1252).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 import numpy as np
 import cv2
 import urllib.request
@@ -33,8 +39,9 @@ from flask_cors import CORS
 # ─────────────────────────────────────────────────────────────────────────────
 # CONFIGURATION NTFY.SH — modifiez ces valeurs
 # ─────────────────────────────────────────────────────────────────────────────
-NTFY_SERVER  = "https://ntfy.sh"          # ou votre serveur auto-hébergé
-NTFY_TOPIC   = "fireguard-alerts"         # ← CHANGEZ ce nom de topic (unique)
+NTFY_SERVER  = os.environ.get("NTFY_SERVER", "https://ntfy.sh")   # ou votre serveur auto-hébergé
+# Topics on ntfy.sh are public: alerts stay off until you choose a private, hard-to-guess topic.
+NTFY_TOPIC   = os.environ.get("NTFY_TOPIC", "")
 NTFY_COOLDOWN = 60                        # secondes entre deux notifications du même type
 
 # Canal mobile principal (Expo Push). Si indisponible, fallback automatique vers ntfy.
@@ -69,6 +76,8 @@ def send_ntfy(title: str, message: str, priority: str = "urgent",
     """
     import urllib.parse
     topic = NTFY_TOPIC
+    if not topic:
+        return False  # ntfy disabled until a topic is configured (NTFY_TOPIC or the dashboard)
     # Encode les valeurs unicode en query params (ntfy les supporte)
     params = urllib.parse.urlencode({
         "title":    title,
@@ -599,80 +608,87 @@ def _update_alert_state(sensor_alert=None, vision_alert=None):
         alert_state.update(next_state)
         return dict(alert_state)
 
+def process_frame(frame, notify=True):
+    """Run the fire/smoke and intruder detectors on one BGR frame, update the shared state, return detections."""
+    orig_h, orig_w = frame.shape[:2]
+    fire_dets = intruder_dets = []
+
+    if VISION_OK:
+        blob = preprocess_frame(frame)
+
+        if camera_state['show_fire']:
+            out_fire = sess_fire.run(None, {'images': blob})[0]
+            fire_dets = decode_yolo(out_fire, orig_h, orig_w,
+                                    conf_thr=camera_state['conf_fire'])
+
+        if camera_state['show_intruder']:
+            out_int  = sess_intruder.run(None, {'images': blob})[0]
+            intruder_dets = decode_yolo(out_int, orig_h, orig_w,
+                                        conf_thr=camera_state['conf_intruder'])
+
+    # Dessiner
+    annotated = frame.copy()
+    if camera_state['show_fire']:
+        draw_detections(annotated, fire_dets, FIRE_NAMES, FIRE_COLORS)
+    if camera_state['show_intruder']:
+        draw_detections(annotated, intruder_dets, INTRUDER_NAMES, INTRUDER_COLORS)
+
+    # Overlay texte statut
+    n_fire = len([d for d in fire_dets if d['class_id']==1])
+    n_smoke= len([d for d in fire_dets if d['class_id']==0])
+    n_ppl  = len([d for d in intruder_dets if d['class_id']==0])
+    n_ani  = len([d for d in intruder_dets if d['class_id']==1])
+    status_parts = []
+    if n_fire:  status_parts.append(f"FEU:{n_fire}")
+    if n_smoke: status_parts.append(f"FUMEE:{n_smoke}")
+    if n_ppl:   status_parts.append(f"PERS:{n_ppl}")
+    if n_ani:   status_parts.append(f"ANIMAL:{n_ani}")
+
+    vision_alert = 'FIRE' if n_fire else ('SMOKE' if n_smoke else ('INTRUSION' if (n_ppl or n_ani) else 'CLEAR'))
+    _update_alert_state(vision_alert=vision_alert)
+
+    status_txt = " | ".join(status_parts) if status_parts else "OK"
+    col_status = (0,0,220) if (n_fire or n_smoke) else (0,200,0) if (n_ppl or n_ani) else (160,160,160)
+    cv2.putText(annotated, f"FIREGUARD  {status_txt}", (10,28),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, col_status, 2, cv2.LINE_AA)
+
+    # Encoder JPEG
+    _, jpg = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
+
+    jpg_bytes = jpg.tobytes()
+    with camera_state['lock']:
+        camera_state['frame_jpg'] = jpg_bytes
+        camera_state['detections'] = {
+            'fire':     fire_dets,
+            'intruder': intruder_dets,
+        }
+
+    # ── Notifications ntfy ──────────────────────────────────────────
+    current_dets = {'fire': fire_dets, 'intruder': intruder_dets}
+    has_fire = any(d['class_id'] == 1 for d in fire_dets)
+    has_smoke = any(d['class_id'] == 0 for d in fire_dets)
+    has_intrusion = bool(intruder_dets)
+
+    if notify and has_fire:                                  # Feu
+        notify_vision_alert('FIRE', current_dets)
+    elif notify and has_smoke:                               # Fumée seule
+        notify_vision_alert('SMOKE', current_dets)
+
+    # Intrusion est déclenchée indépendamment, même si un feu est aussi détecté.
+    if notify and has_intrusion:                             # Intrusion
+        notify_vision_alert('INTRUSION', current_dets)
+    return {'fire': fire_dets, 'intruder': intruder_dets}, jpg_bytes, vision_alert
+
+
 def camera_loop():
     cap = camera_state['cap']
     while camera_state['active'] and cap and cap.isOpened():
         ret, frame = cap.read()
         if not ret:
+            if camera_state.get('loop_video'):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # a video file used as camera restarts at the end
             time.sleep(0.05); continue
-
-        orig_h, orig_w = frame.shape[:2]
-        fire_dets = intruder_dets = []
-
-        if VISION_OK:
-            blob = preprocess_frame(frame)
-
-            if camera_state['show_fire']:
-                out_fire = sess_fire.run(None, {'images': blob})[0]
-                fire_dets = decode_yolo(out_fire, orig_h, orig_w,
-                                        conf_thr=camera_state['conf_fire'])
-
-            if camera_state['show_intruder']:
-                out_int  = sess_intruder.run(None, {'images': blob})[0]
-                intruder_dets = decode_yolo(out_int, orig_h, orig_w,
-                                            conf_thr=camera_state['conf_intruder'])
-
-        # Dessiner
-        annotated = frame.copy()
-        if camera_state['show_fire']:
-            draw_detections(annotated, fire_dets, FIRE_NAMES, FIRE_COLORS)
-        if camera_state['show_intruder']:
-            draw_detections(annotated, intruder_dets, INTRUDER_NAMES, INTRUDER_COLORS)
-
-        # Overlay texte statut
-        n_fire = len([d for d in fire_dets if d['class_id']==1])
-        n_smoke= len([d for d in fire_dets if d['class_id']==0])
-        n_ppl  = len([d for d in intruder_dets if d['class_id']==0])
-        n_ani  = len([d for d in intruder_dets if d['class_id']==1])
-        status_parts = []
-        if n_fire:  status_parts.append(f"FEU:{n_fire}")
-        if n_smoke: status_parts.append(f"FUMEE:{n_smoke}")
-        if n_ppl:   status_parts.append(f"PERS:{n_ppl}")
-        if n_ani:   status_parts.append(f"ANIMAL:{n_ani}")
-
-        vision_alert = 'FIRE' if n_fire else ('SMOKE' if n_smoke else ('INTRUSION' if (n_ppl or n_ani) else 'CLEAR'))
-        _update_alert_state(vision_alert=vision_alert)
-
-        status_txt = " | ".join(status_parts) if status_parts else "OK"
-        col_status = (0,0,220) if (n_fire or n_smoke) else (0,200,0) if (n_ppl or n_ani) else (160,160,160)
-        cv2.putText(annotated, f"FIREGUARD  {status_txt}", (10,28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, col_status, 2, cv2.LINE_AA)
-
-        # Encoder JPEG
-        _, jpg = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
-
-        jpg_bytes = jpg.tobytes()
-        with camera_state['lock']:
-            camera_state['frame_jpg'] = jpg_bytes
-            camera_state['detections'] = {
-                'fire':     fire_dets,
-                'intruder': intruder_dets,
-            }
-
-        # ── Notifications ntfy ──────────────────────────────────────────
-        current_dets = {'fire': fire_dets, 'intruder': intruder_dets}
-        has_fire = any(d['class_id'] == 1 for d in fire_dets)
-        has_smoke = any(d['class_id'] == 0 for d in fire_dets)
-        has_intrusion = bool(intruder_dets)
-
-        if has_fire:                                             # Feu
-            notify_vision_alert('FIRE', current_dets)
-        elif has_smoke:                                          # Fumée seule
-            notify_vision_alert('SMOKE', current_dets)
-
-        # Intrusion est déclenchée indépendamment, même si un feu est aussi détecté.
-        if has_intrusion:                                        # Intrusion
-            notify_vision_alert('INTRUSION', current_dets)
+        process_frame(frame)
 
     with camera_state['lock']:
         camera_state['frame_jpg'] = None
@@ -894,7 +910,9 @@ def camera_start():
     if camera_state['active']:
         return jsonify({'ok':True,'msg':'déjà active'})
     d = request.get_json(force=True) or {}
-    cam_id = int(d.get('cam_id', 0))
+    src = d.get('source', d.get('cam_id', os.environ.get('CAMERA_SOURCE', 0)))
+    cam_id = int(src) if str(src).isdigit() else str(src)   # webcam index, video file or RTSP/HTTP URL
+    camera_state['loop_video'] = isinstance(cam_id, str) and os.path.exists(cam_id)
     cap = cv2.VideoCapture(cam_id)
     if not cap.isOpened():
         return jsonify({'ok':False,'error':f'Impossible d\'ouvrir la caméra {cam_id}'}), 400
@@ -955,6 +973,29 @@ def camera_detections():
 def camera_stream():
     return Response(gen_frames(),
                     mimetype='multipart/x-mixed-replace; boundary=frame')
+
+
+@app.route('/camera/frame', methods=['POST'])
+def camera_frame():
+    """Detect fire, smoke, people and animals on one image sent by the browser (webcam frame or uploaded photo).
+
+    Lets the dashboard work when the camera is on the user's device rather than on the server.
+    Accepts multipart field `image` or a raw JPEG/PNG body. Returns detections and the annotated image.
+    """
+    import base64
+    raw = request.files['image'].read() if 'image' in request.files else request.get_data()
+    frame = cv2.imdecode(np.frombuffer(raw or b'', np.uint8), cv2.IMREAD_COLOR) if raw else None
+    if frame is None:
+        return jsonify({'ok': False, 'error': 'Send an image (JPEG or PNG)'}), 400
+    if not VISION_OK:
+        return jsonify({'ok': False, 'error': 'Vision models not loaded'}), 503
+    h, w = frame.shape[:2]
+    if max(h, w) > 1280:  # keep inference fast on large photos
+        scale = 1280 / max(h, w)
+        frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+    dets, jpg, vision_alert = process_frame(frame, notify=request.args.get('notify') == '1')
+    return jsonify({'ok': True, 'fire': dets['fire'], 'intruder': dets['intruder'], 'vision_alert': vision_alert,
+                    'image': 'data:image/jpeg;base64,' + base64.b64encode(jpg).decode()})
 
 
 @app.route('/ntfy/config', methods=['GET', 'POST'])
@@ -1043,4 +1084,4 @@ if __name__ == '__main__':
     print(f"  Stream caméra  : http://localhost:5000/camera/stream")
     print("="*58)
     print()
-    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)), debug=False, threaded=True)

@@ -39,3 +39,7 @@ myapp/apk_inspect/
 # Native generated folders
 **/ios/
 **/android/
+
+# Local configuration
+.env
+mobile_push_tokens.json

@@ -359,13 +359,15 @@ body.fire-alarm{animation:firePulse 1s ease-in-out infinite;outline:3px solid tr
       <div class="camera-toolbar">
         <button class="cam-btn" id="btn-start" onclick="startCamera()">▶ Démarrer caméra</button>
         <button class="cam-btn stop" id="btn-stop" onclick="stopCamera()" style="display:none">■ Arrêter</button>
+        <button class="cam-btn" id="btn-webcam" onclick="toggleBrowserCam()" title="Analyse la webcam de cet appareil">🎥 Ma webcam</button>
+        <label class="cam-btn" title="Analyse une photo">🖼 Photo<input type="file" accept="image/*" style="display:none" onchange="analysePhoto(this.files[0]);this.value=''"></label>
         <span class="pill info">Sync web/mobile active</span>
       </div>
       <div class="cam-stream-wrap" id="cam-wrap">
         <div class="cam-inactive" id="cam-inactive">
           <span style="font-size:32px">📷</span>
           <span>Caméra inactive</span>
-          <span style="font-size:10px;color:var(--muted)">Lance server.py puis clique "Démarrer caméra"</span>
+          <span style="font-size:10px;color:var(--muted)">Caméra du serveur, webcam de cet appareil ou photo à analyser</span>
         </div>
         <img id="cam-img" src="" style="display:none" alt="flux caméra">
         <div class="cam-overlay" id="cam-overlay"></div>
@@ -939,6 +941,54 @@ function startDetPoll(){
     if(!camActive)return;
     try{const r=await fetch(API+'/camera/detections');const d=await r.json();renderVision(d);}catch{}
   },600);
+}
+
+
+/* ── Browser webcam and photo analysis (frames are sent to /camera/frame) ── */
+let browserCam = null, browserCamTimer = null;
+const camCanvas = document.createElement('canvas');
+
+function showAnnotated(d){
+  const img=document.getElementById('cam-img');
+  img.src=d.image; img.style.display='block';
+  document.getElementById('cam-inactive').style.display='none';
+  renderVision({fire:d.fire,intruder:d.intruder,summary:{vision_alert:d.vision_alert}});
+}
+
+async function sendFrame(blob){
+  const fd=new FormData(); fd.append('image', blob, 'frame.jpg');
+  const r=await fetch(API+'/camera/frame',{method:'POST',body:fd});
+  const d=await r.json();
+  if(!d.ok) throw new Error(d.error||'analyse impossible');
+  return d;
+}
+
+async function analysePhoto(file){
+  if(!file) return;
+  if(browserCam) toggleBrowserCam();
+  try{ showAnnotated(await sendFrame(file)); log('Photo analysée','li'); }
+  catch(e){ log('Analyse photo: '+e.message,'lw'); }
+}
+
+async function toggleBrowserCam(){
+  const btn=document.getElementById('btn-webcam');
+  if(browserCam){
+    clearInterval(browserCamTimer); browserCam.getTracks().forEach(t=>t.stop()); browserCam=null;
+    btn.textContent='🎥 Ma webcam'; log('Webcam arrêtée','li'); return;
+  }
+  try{
+    browserCam=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}});
+  }catch(e){ log('Webcam indisponible: '+e.message,'lw'); return; }
+  const video=document.createElement('video'); video.srcObject=browserCam; video.muted=true; await video.play();
+  btn.textContent='■ Webcam'; log('Webcam de cet appareil analysée en continu','li');
+  let busy=false;
+  browserCamTimer=setInterval(()=>{
+    if(busy||!video.videoWidth) return;
+    busy=true;
+    camCanvas.width=video.videoWidth; camCanvas.height=video.videoHeight;
+    camCanvas.getContext('2d').drawImage(video,0,0);
+    camCanvas.toBlob(async b=>{ try{ showAnnotated(await sendFrame(b)); }catch(e){} busy=false; },'image/jpeg',0.8);
+  },700);
 }
 
 /* ── Presets ── */

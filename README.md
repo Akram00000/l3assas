@@ -1,10 +1,25 @@
 # Al Assas - FireGuard Platform
 
-## Demo
+## Try it in two minutes
 
-Set sensor values and watch the fused risk score, fire-danger index and alerts respond. Camera detections are simulated.
+```bash
+pip install -r requirements.txt
+python server.py            # http://localhost:5000
+```
 
-[Open the case study and interactive demo](https://portfolio-main-akram00000s-projects.vercel.app/work/fireguard)
+Open the dashboard, move the sensor sliders or pick a preset (normal, heatwave, fire) to run the gas and weather ONNX models, then test the vision models three ways:
+
+- **🎥 Ma webcam:** frames from your browser's webcam are analysed by the fire/smoke and intruder detectors (works locally and when hosted).
+- **🖼 Photo:** upload a picture of a fire, smoke, a person or an animal.
+- **▶ Démarrer caméra:** a camera attached to the server; set `CAMERA_SOURCE` to a video file or an RTSP/HTTP stream to use one instead.
+
+With Docker: `docker build -t fireguard . && docker run -p 7860:7860 fireguard`.
+
+Push alerts: the Expo app registers for push notifications; [ntfy](https://ntfy.sh) is the fallback channel and stays off until you set a private topic (`NTFY_TOPIC` or the dashboard), because ntfy.sh topics are public.
+
+Tests: `pytest` (model loading, sensor pipeline, frame detection).
+
+[Case study](https://portfolio-main-akram00000s-projects.vercel.app/work/fireguard)
 
 Comprehensive wildfire and intrusion monitoring platform that combines:
 - A mobile operations app built with Expo/React Native
