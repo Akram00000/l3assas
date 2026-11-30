@@ -2,9 +2,9 @@
 
 ## Demo
 
-Compare normal, high-risk, and fire-alert conditions using fictional sensor readings.
+Set sensor values and watch the fused risk score, fire-danger index and alerts respond. Camera detections are simulated.
 
-[Open the demo on GitHub Pages](https://akram00000.github.io/project-demos/?project=fireguard) · [Portfolio demo](https://portfolio-main-akram00000s-projects.vercel.app/demos/index.html?project=fireguard)
+[Open the case study and interactive demo](https://portfolio-main-akram00000s-projects.vercel.app/work/fireguard)
 
 Comprehensive wildfire and intrusion monitoring platform that combines:
 - A mobile operations app built with Expo/React Native
