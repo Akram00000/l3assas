@@ -902,8 +902,14 @@ function applyCameraState(nextState, source='sync'){
     document.getElementById('pill-cam').textContent='● Cam ON';
     startDetPoll();
   }else{
-    document.getElementById('cam-img').style.display='none';
-    document.getElementById('cam-inactive').style.display='flex';
+    // Only clear the view if it was showing the server camera; a photo or browser-webcam result stays visible
+    // (this branch runs on every 2 s status poll while the server camera is off).
+    const img = document.getElementById('cam-img');
+    if(prev || (img.src && img.src.includes('/camera/stream'))){
+      img.style.display='none';
+      img.removeAttribute('src');
+      document.getElementById('cam-inactive').style.display='flex';
+    }
     document.getElementById('btn-start').style.display='inline-block';
     document.getElementById('btn-stop').style.display='none';
     document.getElementById('pill-cam').className='pill info';
